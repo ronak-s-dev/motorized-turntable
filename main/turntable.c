@@ -116,6 +116,40 @@ void oled_draw_digit(int x, int y, uint8_t digit) {
   }
 }
 
+// Draws a digit scaled up by an integer factor (scale 1 = 5x7 pixels).
+void oled_draw_digit_scaled(int x, int y, uint8_t digit, int scale) {
+  if (digit > 9 || scale < 1) {
+    return;
+  }
+
+  for (int row = 0; row < 7; row++) {
+    for (int col = 0; col < 5; col++) {
+      if (digit_font[digit][row] & (1 << (4 - col))) {
+        for (int dy = 0; dy < scale; dy++) {
+          for (int dx = 0; dx < scale; dx++) {
+            oled_draw_pixel(x + col * scale + dx, y + row * scale + dy, true);
+          }
+        }
+      }
+    }
+  }
+}
+
+// Draws a non-negative integer, right-aligned so its last digit ends at
+// x_right. Digits are spaced one scaled pixel apart.
+void oled_draw_number_right(int x_right, int y, int value, int scale) {
+  if (value < 0) {
+    value = 0;
+  }
+
+  int x = x_right - 5 * scale;
+  do {
+    oled_draw_digit_scaled(x, y, (uint8_t)(value % 10), scale);
+    value /= 10;
+    x -= 6 * scale;
+  } while (value > 0);
+}
+
 // Transfers the complete framebuffer to the SSD1306 display.
 esp_err_t oled_flush(esp_lcd_panel_handle_t panel) {
   return esp_lcd_panel_draw_bitmap(panel, 0, 0, OLED_WIDTH, OLED_HEIGHT,
@@ -137,6 +171,11 @@ esp_err_t oled_flush(esp_lcd_panel_handle_t panel) {
 #define MOTOR_MAX_STEP_FREQ_HZ 600
 #define MOTOR_RAMP_STEP_HZ 5
 #define MOTOR_RAMP_INTERVAL_US 100000
+
+// Set to 1 to print every encoder transition. Leave at 0 for normal use:
+// printing several lines per transition at 115200 baud is slow enough that a
+// fast knob turn can overflow the 32-entry encoder queue and lose steps.
+#define ENCODER_DEBUG_LOG 0
 
 // ============================================================
 // Encoder Interrupt Handling
@@ -252,13 +291,9 @@ void app_main(void) {
   // Configure motor direction and enable signals as outputs.
   // TMC2209 EN is active LOW.
 
-  ESP_ERROR_CHECK(
-      check_gpio_error(gpio_set_direction(MOTOR_DIR_GPIO, GPIO_MODE_OUTPUT),
-                       "configure motor direction"));
-
-  ESP_ERROR_CHECK(
-      check_gpio_error(gpio_set_direction(MOTOR_EN_GPIO, GPIO_MODE_OUTPUT),
-                       "configure motor enable"));
+  // Set the output levels BEFORE switching the pins to outputs. A GPIO's
+  // output latch defaults to 0, so configuring EN as an output first would
+  // briefly enable the driver (EN is active LOW).
 
   // Keep the motor driver disabled during initialisation.
   ESP_ERROR_CHECK(check_gpio_error(gpio_set_level(MOTOR_EN_GPIO, 1),
@@ -267,6 +302,14 @@ void app_main(void) {
   // Set the initial motor direction.
   ESP_ERROR_CHECK(check_gpio_error(gpio_set_level(MOTOR_DIR_GPIO, 0),
                                    "set initial motor direction"));
+
+  ESP_ERROR_CHECK(
+      check_gpio_error(gpio_set_direction(MOTOR_EN_GPIO, GPIO_MODE_OUTPUT),
+                       "configure motor enable"));
+
+  ESP_ERROR_CHECK(
+      check_gpio_error(gpio_set_direction(MOTOR_DIR_GPIO, GPIO_MODE_OUTPUT),
+                       "configure motor direction"));
 
   // Configure a 1 MHz timer resolution.
   // Initial period: 10,000 ticks = 10 ms = 100 Hz.
@@ -446,6 +489,13 @@ void app_main(void) {
 
   printf("I2C bus initialised successfully!\n");
 
+  // Diagnostic: check that something ACKs at the OLED address. If this
+  // fails, the problem is wiring, power or address (some modules use 0x3D),
+  // not the SSD1306 driver code.
+  err = i2c_master_probe(i2c_bus_handle, 0x3C, 50);
+  printf("I2C probe at 0x3C: %s\n",
+         err == ESP_OK ? "device found" : esp_err_to_name(err));
+
   // OLED Configuration
   // ============================================================
   // OLED: I2C Panel IO Configuration
@@ -473,7 +523,7 @@ void app_main(void) {
 
   if (err != ESP_OK) {
     printf("Failed to create OLED panel IO: %s\n", esp_err_to_name(err));
-    return;
+    oled_io_handle = NULL;
   }
 
   // ============================================================
@@ -493,27 +543,49 @@ void app_main(void) {
   };
 
   esp_lcd_panel_handle_t oled_panel_handle = NULL;
+  bool oled_ok = false;
 
   err = esp_lcd_new_panel_ssd1306(oled_io_handle, &panel_config,
                                   &oled_panel_handle);
 
   if (err != ESP_OK) {
-    printf("Failed to create SSD1306 panel: %s\n", esp_err_to_name(err));
-    return;
-  }
-
-  // ============================================================
-  // OLED: Reset and Initialise
-  // ============================================================
-
-  oled_clear();
-  err = oled_flush(oled_panel_handle);
-
-  if (err != ESP_OK) {
-    printf("OLED framebuffer transfer failed! Continuing without OLED.\n");
+    printf("Failed to create SSD1306 panel: %s. Continuing without OLED.\n",
+           esp_err_to_name(err));
   } else {
-    printf("OLED panel initialised and switched on!\n");
+    // ============================================================
+    // OLED: Reset, Initialise and switch on
+    // esp_lcd_panel_init() sends the SSD1306 start-up sequence
+    // (charge pump, addressing mode, etc.). Without it, and without
+    // esp_lcd_panel_disp_on_off(true), the panel stays dark even when
+    // I2C transfers succeed.
+    // ============================================================
+    err = esp_lcd_panel_reset(oled_panel_handle);
+
+    if (err == ESP_OK) {
+      err = esp_lcd_panel_init(oled_panel_handle);
+    }
+
+    if (err == ESP_OK) {
+      err = esp_lcd_panel_disp_on_off(oled_panel_handle, true);
+    }
+
+    if (err == ESP_OK) {
+      oled_clear();
+      err = oled_flush(oled_panel_handle);
+    }
+
+    if (err == ESP_OK) {
+      oled_ok = true;
+      printf("OLED panel initialised and switched on!\n");
+    } else {
+      printf("OLED initialisation failed: %s. Continuing without OLED.\n",
+             esp_err_to_name(err));
+    }
   }
+
+  // Force the first display refresh in the main loop.
+  int displayed_rpm = -1;
+  int64_t last_oled_update_us = 0;
 
   // ============================================================
   // Main application loop
@@ -569,29 +641,37 @@ void app_main(void) {
       if (prev_state != encoder_info_rec_from_queue) {
         int direction =
             direction_table[prev_state][encoder_info_rec_from_queue];
-        // DEBUG LOG
+#if ENCODER_DEBUG_LOG
         printf("Transition: %d -> %d | Direction: %+d\n", prev_state,
                encoder_info_rec_from_queue, direction);
         printf("State: %d | CLK: %d | DT: %d\n", encoder_info_rec_from_queue,
                (encoder_info_rec_from_queue >> 1) & 1,
                encoder_info_rec_from_queue & 1);
+#endif
         switch (direction) {
         case +1:
         case -1:
           increase_or_decrease_rpm(direction, &target_rpm);
           break;
         default:
-          if (prev_state != encoder_info_rec_from_queue) {
-            printf("Invalid encoder transition: %d -> %d\n", prev_state,
-                   encoder_info_rec_from_queue);
-          }
+#if ENCODER_DEBUG_LOG
+          printf("Invalid encoder transition: %d -> %d\n", prev_state,
+                 encoder_info_rec_from_queue);
+#endif
           break;
         }
-        if (direction == 1 || direction == -1) {
+        // Only retarget while the motor is running and NOT already
+        // stopping. Otherwise a knob turn during a ramp-down would cancel
+        // the stop and speed the motor back up, and a knob turn while
+        // stopped would ramp the (idle) step generator in the background.
+        // Starting always requires a button press.
+        if ((direction == 1 || direction == -1) && motor_running &&
+            target_frequency_hz != 0) {
           if (target_rpm > 0) {
             target_frequency_hz = target_rpm_to_frequency(target_rpm);
           } else {
             target_frequency_hz = 0;
+            printf("Target RPM reached zero, motor stopping...\n");
           }
         }
       }
@@ -599,6 +679,22 @@ void app_main(void) {
     }
 
     motor_ramp_update();
+
+    // Redraw the target value only when it changes, and at most every
+    // 200 ms. A full-frame transfer at 100 kHz takes roughly 100 ms and
+    // blocks this loop, so it must not run on every iteration.
+    if (oled_ok && target_rpm != displayed_rpm &&
+        (now_us - last_oled_update_us) >= 200000) {
+      oled_clear();
+      oled_draw_number_right(OLED_WIDTH - 4, 18, target_rpm, 4);
+
+      if (oled_flush(oled_panel_handle) == ESP_OK) {
+        displayed_rpm = target_rpm;
+      } else {
+        printf("OLED framebuffer transfer failed!\n");
+      }
+      last_oled_update_us = esp_timer_get_time();
+    }
   }
 }
 
@@ -625,7 +721,9 @@ void increase_or_decrease_rpm(int direction, int *rpm) {
     transition_count--;
   }
 
+#if ENCODER_DEBUG_LOG
   printf("Transition accumulator: %d\n", transition_count);
+#endif
 
   if (transition_count >= 4) {
     if (*rpm < 100) {
@@ -638,6 +736,8 @@ void increase_or_decrease_rpm(int direction, int *rpm) {
       *rpm -= 1;
     }
     transition_count = 0;
+  } else {
+    return; // No detent completed yet
   }
   printf("Target RPM: %d\n", *rpm);
 }

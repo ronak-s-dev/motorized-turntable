@@ -510,17 +510,22 @@ void app_main(void) {
   err = oled_flush(oled_panel_handle);
 
   if (err != ESP_OK) {
-    printf("OLED framebuffer transfer failed!\n");
-    return;
+    printf("OLED framebuffer transfer failed! Continuing without OLED.\n");
+  } else {
+    printf("OLED panel initialised and switched on!\n");
   }
-
-  printf("OLED panel initialised and switched on!\n");
 
   // ============================================================
   // Main application loop
   // Button debounce and encoder event processing.
   // ============================================================
+  bool loop_started_logged = false;
   while (1) {
+    if (!loop_started_logged) {
+      printf("Main application loop is running!\n");
+      loop_started_logged = true;
+    }
+
     curr_btn_state = gpio_get_level(GPIO_NUM_27);
     now_us = esp_timer_get_time();
 
